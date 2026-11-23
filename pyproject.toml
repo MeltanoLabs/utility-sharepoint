@@ -1,0 +1,149 @@
+[build-system]
+requires = [
+    "hatchling>=1,<2",
+    "hatch-vcs>=0.5",
+]
+build-backend = "hatchling.build"
+
+[project]
+name = "utility-sharepoint"
+dynamic = ["version"]
+description = "Meltano utility to upload files to, and download files from, SharePoint document libraries, built with the Meltano Singer SDK."
+readme = "README.md"
+authors = [
+    { name = "Naveen Kumar A" },
+    { name = "Meltano" },
+]
+keywords = [
+    "ELT",
+    "SharePoint",
+    "Microsoft Graph",
+    "Meltano",
+    "utility",
+]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+]
+license = "Apache-2.0"
+license-files = [ "LICENSE" ]
+requires-python = ">=3.10"
+dependencies = [
+    "click>=8",
+    "requests~=2.34.2",
+    "singer-sdk~=0.54.9",
+]
+
+[project.scripts]
+# CLI declaration
+sharepoint = 'utility_sharepoint.utility:SharePointUtility.cli'
+
+[dependency-groups]
+dev = [
+    { include-group = "test" },
+]
+test = [
+    "pytest>=9.0.3",
+    "pytest-github-actions-annotate-failures>=0.4",
+    "responses>=0.25.8",
+]
+typing = [
+    "mypy>=2.1",
+    "ty>=0.0.41",
+    "types-PyYAML",
+    "types-requests",
+]
+
+[tool.hatch.version]
+fallback-version = "0.1.0.dev0"
+source = "vcs"
+
+[tool.mypy]
+enable_error_code = [
+    "ignore-without-code",
+    "redundant-expr",
+    "truthy-bool",
+]
+warn_redundant_casts = true
+warn_unreachable = true
+warn_unused_configs = true
+warn_unused_ignores = true
+
+[tool.ty.rules]
+missing-override-decorator = "error"
+unused-type-ignore-comment = "ignore"
+
+[tool.pytest]
+addopts = [
+    "-ra",
+]
+filterwarnings = [
+    "error",
+    "once:Python 3.* its end of life:FutureWarning",
+]
+log_level = "INFO"
+minversion = "9"
+strict = true
+testpaths = [
+    "tests",
+]
+
+[tool.ruff]
+line-length = 100
+required-version = ">=0.16.0"
+
+[tool.ruff.lint]
+future-annotations = true
+ignore = [
+    "COM812",  # missing-trailing-comma
+    "CPY",     # copyright notices
+]
+select = ["ALL"]
+
+[tool.ruff.lint.flake8-annotations]
+allow-star-arg-any = true
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = [
+    "PLR2004",  # magic-value-comparison
+    "S101",     # assert
+    "S106",     # hardcoded-password-func-arg
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+# This configuration can be used to customize tox environments
+[tool.tox]
+requires = [
+    "tox>=4.53",
+    "tox-uv>=1.35",
+]
+env_list = [
+    "typing",
+    { prefix = "3.", start = 10 },
+]
+
+[tool.tox.env_run_base]
+description = "run tests on Python {env_name}"
+runner = "uv-venv-lock-runner"
+pass_env = [
+    "CI",
+    "GITHUB_*",
+]
+dependency_groups = [ "test" ]
+commands = [ [ "pytest", { replace = "posargs", default = [ "tests" ], extend = true } ] ]
+
+[tool.tox.env.typing]
+description = "type checks"
+dependency_groups = [ "test", "typing" ]
+commands = [
+    [ "mypy", { replace = "posargs", default = [ "utility_sharepoint", "tests" ], extend = true } ],
+    [ "ty", "check", { replace = "posargs", default = [ "utility_sharepoint", "tests" ], extend = true } ],
+]

@@ -1,0 +1,192 @@
+send_anonymous_usage_stats: true
+project_id: utility-sharepoint
+default_environment: dev
+requires_meltano: '>=4.0'
+environments:
+- name: dev
+plugins:
+  utilities:
+  - name: sharepoint
+    namespace: sharepoint
+    label: SharePoint
+    description: Upload files to, and download files from, SharePoint document libraries
+    pip_url: -e .
+    executable: sharepoint
+    commands:
+      download:
+        args: download
+        description: Download the file or folder at `remote_path` into the `local_path` directory.
+      upload:
+        args: upload
+        description: Upload the file, directory or glob at `local_path` into the `remote_path` folder.
+      list:
+        args: list
+        description: List the file or folder contents at `remote_path`, to check paths and credentials
+          without transferring anything.
+    settings:
+    - name: tenant_id
+      kind: string
+      label: Tenant ID
+      description: Directory (tenant) ID of the Microsoft Entra ID tenant that owns the SharePoint site,
+        e.g. `00000000-0000-0000-0000-000000000000`. Required for client credentials. For refresh tokens,
+        defaults to `common`.
+    - name: client_id
+      kind: string
+      label: Client ID
+      description: Application (client) ID of the Microsoft Entra ID app registration used to call Microsoft
+        Graph. Required unless a `refresh_proxy_url` is set.
+    - name: client_secret
+      kind: password
+      label: Client Secret
+      description: Client secret value of the app registration. Required for app-only access (client credentials
+        grant), which needs the Graph application permission `Sites.ReadWrite.All`, or `Sites.Selected`
+        with access granted to the site.
+      sensitive: true
+    - name: refresh_token
+      kind: password
+      label: Refresh Token
+      description: OAuth refresh token for delegated access as a user, with the scopes `Files.ReadWrite.All`
+        and `offline_access`. When set, it is used instead of the client credentials grant.
+      sensitive: true
+    - name: refresh_proxy_url
+      kind: string
+      label: Refresh Proxy URL
+      description: URL of an OAuth refresh proxy that exchanges `refresh_token` for an access token, so
+        the app's client secret does not need to be configured here. The proxy is sent a JSON body with
+        `grant_type` and `refresh_token`.
+    - name: refresh_proxy_url_auth
+      kind: password
+      label: Refresh Proxy URL Auth
+      description: Value of the `Authorization` header sent to `refresh_proxy_url`, e.g. `Bearer <token>`.
+      sensitive: true
+    - name: site_url
+      kind: string
+      label: Site URL
+      description: URL of the SharePoint site, e.g. `https://<tenant>.sharepoint.com/sites/<site>`. Use
+        the root URL `https://<tenant>.sharepoint.com` for the root site. Either this or `site_id` is
+        required, unless `drive_id` is set.
+    - name: site_id
+      kind: string
+      label: Site ID
+      description: Microsoft Graph ID of the SharePoint site, in the form `<hostname>,<site-collection-id>,<web-id>`.
+        Takes precedence over `site_url`.
+    - name: drive_name
+      kind: string
+      label: Document Library
+      description: Name of the document library on the site. The default library is called `Documents`
+        (its URL ends in `Shared Documents`); either name is accepted. Ignored when `drive_id` is set.
+      value: Documents
+    - name: drive_id
+      kind: string
+      label: Drive ID
+      description: Microsoft Graph ID of the document library. When set, the site and `drive_name` are
+        not looked up.
+    - name: remote_path
+      kind: string
+      label: Remote Path
+      description: Path in the document library, relative to its root, e.g. `Reports/2026`. `download`
+        and `list` read the file or folder at this path; `upload` writes into this folder. Leave empty
+        for the root of the library. Can be overridden with `--remote-path`.
+      value: ''
+    - name: local_path
+      kind: string
+      label: Local Path
+      description: Path on the local machine. `download` writes into this directory, creating it if needed.
+        `upload` reads this file, directory, or glob pattern (e.g. `output/*.csv` or `output/**/*.parquet`).
+        Relative paths are resolved from the working directory, which is the project root under Meltano.
+        Can be overridden with `--local-path`.
+    - name: include_patterns
+      kind: array
+      label: Include Patterns
+      description: Glob patterns of files to transfer when the source is a folder, e.g. `["*.csv", "*.xlsx"]`.
+        Each is matched, case-insensitively, against the file name and the path relative to the source
+        folder. Defaults to every file.
+    - name: exclude_patterns
+      kind: array
+      label: Exclude Patterns
+      description: Glob patterns of files to leave out when the source is a folder, e.g. `["~$*", "*.tmp"]`.
+        Matched like `include_patterns`, and applied after them.
+    - name: recursive
+      kind: boolean
+      label: Recursive
+      description: Whether to include files in sub-folders when the source is a folder. Has no effect
+        on glob patterns, where `**` controls depth.
+      value: false
+    - name: preserve_folder_structure
+      kind: boolean
+      label: Preserve Folder Structure
+      description: Whether to recreate sub-folders at the destination. When false, every file is written
+        directly into the destination folder, and files with the same name are handled by `conflict_behavior`.
+      value: true
+    - name: modified_since
+      kind: date_iso8601
+      label: Modified Since
+      description: 'Download only: skip files last modified before this ISO 8601 date or date-time, e.g.
+        `2026-01-01` or `2026-01-01T09:00:00Z`. Values without a time zone are taken as UTC.'
+    - name: conflict_behavior
+      kind: options
+      label: Conflict Behavior
+      description: 'What to do when a file already exists at the destination: `replace` overwrites it,
+        `rename` keeps both by saving the new file as `name (1).ext`, `skip` leaves the existing file
+        and moves on, and `fail` stops with an error.'
+      options:
+      - label: Replace
+        value: replace
+      - label: Rename
+        value: rename
+      - label: Skip
+        value: skip
+      - label: Fail
+        value: fail
+      value: replace
+    - name: create_missing_folders
+      kind: boolean
+      label: Create Missing Folders
+      description: 'Upload only: whether to create `remote_path` and any sub-folders that do not exist
+        yet. When false, uploading into a missing folder fails.'
+      value: true
+    - name: delete_source_after_transfer
+      kind: boolean
+      label: Delete Source After Transfer
+      description: Whether to delete each source file once it has been transferred, to move files rather
+        than copy them. Downloaded files are deleted from SharePoint (to the site recycle bin); uploaded
+        files are deleted from the local disk.
+      value: false
+    - name: fail_on_no_files
+      kind: boolean
+      label: Fail On No Files
+      description: Whether to exit with an error when no files match the path and patterns. When false,
+        a warning is logged and the command succeeds.
+      value: false
+    - name: dry_run
+      kind: boolean
+      label: Dry Run
+      description: Whether to only log what would be transferred, without uploading, downloading, creating
+        folders or deleting anything. Can be turned on with `--dry-run`.
+      value: false
+    - name: chunk_size_mb
+      kind: integer
+      label: Chunk Size (MB)
+      description: Size of each chunk, in MiB, when streaming downloads and when uploading files larger
+        than 4 MiB through an upload session. Rounded down to a multiple of 320 KiB, as Graph requires.
+        Maximum 60.
+      value: 10
+    - name: request_timeout
+      kind: integer
+      label: Request Timeout
+      description: Seconds to wait for each request to Microsoft Graph before failing.
+      value: 300
+    - name: max_retries
+      kind: integer
+      label: Max Retries
+      description: How many times to retry a request after throttling (`429`) or a server error (`5xx`),
+        honouring the `Retry-After` header.
+      value: 5
+    settings_group_validation:
+    - - tenant_id
+      - client_id
+      - client_secret
+    - - client_id
+      - refresh_token
+    - - refresh_token
+      - refresh_proxy_url
