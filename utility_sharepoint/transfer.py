@@ -120,6 +120,46 @@ def rename_target(path: Path) -> Path:
         counter += 1
 
 
+def check_destinations(
+    pairs: Sequence[tuple[str, str]], config: Mapping[str, Any], *, ignore_case: bool
+) -> None:
+    """Stop before transferring anything when two source files share a destination.
+
+    This happens when `preserve_folder_structure` is false and files in different sub-folders
+    have the same name. With `replace` (or `fail`), the second file would overwrite (or stop
+    the run after) the first one, and `delete_source_after_transfer` would then have deleted
+    both sources, losing the first file. `rename` and `skip` handle a repeated destination
+    like any other existing file, so they are let through.
+
+    Args:
+        pairs: Each source file and its destination, in transfer order.
+        config: The utility config.
+        ignore_case: Whether destinations differing only in case are the same file, as they
+            are in SharePoint.
+
+    Raises:
+        SharePointError: If two sources share a destination and `conflict_behavior` is
+            `replace` or `fail`.
+    """
+    if config["conflict_behavior"] not in {"replace", "fail"}:
+        return
+    seen: dict[str, str] = {}
+    clashes: list[str] = []
+    for source, destination in pairs:
+        key = destination.casefold() if ignore_case else destination
+        if key in seen:
+            clashes.append(f"'{seen[key]}' and '{source}' -> '{destination}'")
+        else:
+            seen[key] = source
+    if clashes:
+        msg = (
+            "Several files would be written to the same destination, so one would overwrite "
+            f"another: {'; '.join(clashes)}. Nothing was transferred. Turn on "
+            "`preserve_folder_structure`, or set `conflict_behavior` to `rename` or `skip`"
+        )
+        raise SharePointError(msg)
+
+
 def _finish(
     summary: TransferSummary,
     verb: str,
@@ -195,9 +235,17 @@ def download(client: GraphClient, config: Mapping[str, Any]) -> TransferSummary:
     summary = TransferSummary()
     found = 0
 
-    for item, relative in _remote_files(client, config):
+    files = [
+        (item, local_dir / (relative if config["preserve_folder_structure"] else item.name))
+        for item, relative in _remote_files(client, config)
+    ]
+    check_destinations(
+        [(item.path, str(target)) for item, target in files], config, ignore_case=False
+    )
+
+    for item, planned_target in files:
         found += 1
-        target = local_dir / (relative if config["preserve_folder_structure"] else item.name)
+        target = planned_target
 
         if target.exists():
             if conflict == "skip":
@@ -284,13 +332,6 @@ def _local_files(config: Mapping[str, Any]) -> Iterator[tuple[Path, str]]:
                 yield path, relative
 
 
-def _read_chunks(path: Path, chunk_size: int) -> Iterator[bytes]:
-    """Yield a file's contents in chunks of `chunk_size` bytes."""
-    with path.open("rb") as fh:
-        while chunk := fh.read(chunk_size):
-            yield chunk
-
-
 def upload(client: GraphClient, config: Mapping[str, Any]) -> TransferSummary:
     """Upload the file, directory or glob at `local_path` into the `remote_path` folder.
 
@@ -309,10 +350,18 @@ def upload(client: GraphClient, config: Mapping[str, Any]) -> TransferSummary:
     ready_folders: set[str] = set()
     found = 0
 
-    for path, relative in _local_files(config):
+    files = [
+        (
+            path,
+            join_path(remote_root, relative if config["preserve_folder_structure"] else path.name),
+        )
+        for path, relative in _local_files(config)
+    ]
+    # SharePoint file names are case-insensitive.
+    check_destinations([(str(p), d) for p, d in files], config, ignore_case=True)
+
+    for path, destination in files:
         found += 1
-        name = relative if config["preserve_folder_structure"] else path.name
-        destination = join_path(remote_root, name)
         folder = destination.rpartition("/")[0]
         size = path.stat().st_size
 
@@ -333,9 +382,7 @@ def upload(client: GraphClient, config: Mapping[str, Any]) -> TransferSummary:
             if size <= SIMPLE_UPLOAD_LIMIT:
                 item = client.upload_small(destination, path.read_bytes(), graph_conflict)
             else:
-                item = client.upload_large(
-                    destination, _read_chunks(path, chunk_size), size, graph_conflict
-                )
+                item = client.upload_large(destination, path, size, graph_conflict, chunk_size)
             if item.path != destination:
                 logger.info("Saved as '%s' because the name was taken", item.path)
             if config["delete_source_after_transfer"]:

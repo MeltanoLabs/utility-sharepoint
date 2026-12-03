@@ -166,3 +166,48 @@ def test_throttled_request_is_retried(graph: FakeGraph, config: dict[str, Any]) 
     assert client_for(config, max_retries=2).get_item("") is not None
     # The first request, the site lookup, was throttled and sent again
     assert graph.calls("GET").count("/sites/example.sharepoint.com:/sites/team") == 2
+
+
+def test_server_error_on_read_is_retried(graph: FakeGraph, config: dict[str, Any]) -> None:
+    """A `GET` that fails with a server error is sent again."""
+    graph.fail_next = [500]
+
+    assert client_for(config, max_retries=2, drive_id=DRIVE_ID).get_item("") is not None
+    assert graph.calls("GET") == [f"/drives/{DRIVE_ID}/root", f"/drives/{DRIVE_ID}/root"]
+
+
+def test_server_error_on_write_is_not_resent(graph: FakeGraph, config: dict[str, Any]) -> None:
+    """A `PUT` that fails with a server error is not sent again, as Graph may have acted on it.
+
+    Sending an upload again after a lost response could save a second, renamed copy.
+    """
+    graph.fail_next = [500]
+    client = client_for(config, max_retries=2, drive_id=DRIVE_ID)
+
+    with pytest.raises(SharePointError, match="failed with 500"):
+        client.upload_small("a.csv", b"a", "rename")
+    assert graph.calls("PUT") == [f"/drives/{DRIVE_ID}/root:/a.csv:/content"]
+
+
+def test_throttled_write_is_resent(graph: FakeGraph, config: dict[str, Any]) -> None:
+    """A throttled (`429`) `PUT` is sent again, as Graph did not act on it."""
+    graph.fail_next = [429]
+    client = client_for(config, max_retries=2, drive_id=DRIVE_ID)
+
+    client.upload_small("a.csv", b"a", "rename")
+
+    assert graph.files() == {"a.csv": b"a"}
+    assert len(graph.calls("PUT")) == 2
+
+
+def test_delete_of_missing_item_succeeds(graph: FakeGraph, config: dict[str, Any]) -> None:
+    """Deleting an item that is already gone, e.g. after a lost response, is not an error."""
+    item = graph.add_file("a.csv")
+    client = client_for(config, drive_id=DRIVE_ID)
+    drive_item = client.get_item("a.csv")
+    assert drive_item is not None
+    del graph.items[item.path]
+
+    client.delete(drive_item)
+
+    assert graph.calls("DELETE") == [f"/drives/{DRIVE_ID}/items/{item.id}"]

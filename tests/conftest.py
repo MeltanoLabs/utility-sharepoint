@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import pytest
+import requests
 import responses
 from singer_sdk.configuration import _dict_config
 
@@ -70,6 +71,10 @@ class FakeGraph:
     requests: list[tuple[str, str]] = field(default_factory=list)
     token_requests: list[dict[str, list[str]] | dict[str, Any]] = field(default_factory=list)
     upload_chunks: list[str] = field(default_factory=list)
+    # Faults for the next upload session chunks, as (when, status): "before" answers `status`
+    # without storing the chunk; "after" stores it, then answers `status`, or drops the
+    # connection when `status` is 0, so the response is lost.
+    chunk_faults: list[tuple[str, int]] = field(default_factory=list)
     fail_next: list[int] = field(default_factory=list)
     deny_writes: bool = False  # answer every non-GET Graph request with 403, like a read-only app
     page_size: int = 1000
@@ -137,14 +142,42 @@ class FakeGraph:
 
     def upload_session(self, request: PreparedRequest) -> Response:
         """Answer a chunk sent to the upload session URL."""
-        self.upload_chunks.append(request.headers["Content-Range"])
+        content_range = request.headers["Content-Range"]
+        self.upload_chunks.append(content_range)
         assert "Authorization" not in request.headers
         body = request.body if isinstance(request.body, bytes) else b""
+        start = int(content_range.split()[1].split("-", 1)[0])
+        if start != len(self._upload["data"]):
+            # Like Graph, refuse a chunk that does not start at the next expected byte
+            return 416, {}, json.dumps({"error": {"code": "invalidRange"}})
+        when, status = self.chunk_faults.pop(0) if self.chunk_faults else ("", 0)
+        if when == "before":
+            return status, {}, json.dumps({"error": {"code": "serviceNotAvailable"}})
+
         self._upload["data"] += body
-        total = int(request.headers["Content-Range"].rsplit("/", 1)[1])
+        total = int(content_range.rsplit("/", 1)[1])
+        result: Response
         if len(self._upload["data"]) < total:
-            return 202, {}, json.dumps({"nextExpectedRanges": [f"{len(self._upload['data'])}-"]})
-        return self._store(self._upload["path"], self._upload["data"], self._upload["conflict"])
+            result = 202, {}, json.dumps({"nextExpectedRanges": [f"{len(self._upload['data'])}-"]})
+        else:
+            result = self._store(
+                self._upload["path"], self._upload["data"], self._upload["conflict"]
+            )
+            self._upload["done"] = True
+
+        if when == "after":
+            if status == 0:
+                msg = "Connection reset by peer"
+                raise requests.ConnectionError(msg)
+            return status, {}, json.dumps({"error": {"code": "generalException"}})
+        return result
+
+    def upload_status(self, _request: PreparedRequest) -> Response:
+        """Answer a request for the upload session's status."""
+        if self._upload.get("done"):
+            return 404, {}, json.dumps({"error": {"code": "itemNotFound"}})
+        expected = [f"{len(self._upload['data'])}-"]
+        return 200, {}, json.dumps({"nextExpectedRanges": expected})
 
     def graph(self, request: PreparedRequest) -> Response:  # noqa: C901, PLR0911, PLR0912
         """Answer a Graph API request."""
@@ -245,6 +278,7 @@ def graph() -> Iterator[FakeGraph]:
         mock.add_callback(responses.POST, re.compile(rf"{LOGIN_URL}/.*"), callback=fake.token)
         mock.add_callback(responses.POST, "https://proxy.example.com/token", callback=fake.token)
         mock.add_callback(responses.PUT, UPLOAD_URL, callback=fake.upload_session)
+        mock.add_callback(responses.GET, UPLOAD_URL, callback=fake.upload_status)
         mock.add_callback(responses.DELETE, UPLOAD_URL, callback=lambda _: (204, {}, ""))
         for method in (responses.GET, responses.PUT, responses.POST, responses.DELETE):
             mock.add_callback(method, re.compile(rf"{GRAPH_URL}/.*"), callback=fake.graph)

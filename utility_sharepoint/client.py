@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -12,8 +13,14 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+if sys.version_info >= (3, 12):
+    from typing import override
+else:
+    from typing_extensions import override
+
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
+    from pathlib import Path
 
 GRAPH_URL = "https://graph.microsoft.com/v1.0"
 LOGIN_URL = "https://login.microsoftonline.com"
@@ -23,7 +30,39 @@ GRAPH_SCOPE = "https://graph.microsoft.com/.default"
 # before expiry does not fail mid-transfer.
 TOKEN_EXPIRY_MARGIN = 300
 
+# Graph answers `429` and `503` without acting on the request, so a request of any method can
+# be sent again after them.
+THROTTLED_STATUSES = frozenset({429, 503})
+# A `500`, `502` or `504`, or a lost response, can come after Graph has acted on the request,
+# so only requests that are safe to repeat are sent again then. A repeated `DELETE` of an item
+# that is already gone answers `404`, which `GraphClient.delete` treats as success.
+REPEATABLE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "DELETE"})
+# Upload session chunk responses after which the session is asked where to resume: server
+# errors, and `416` when a chunk that was already received is sent again.
+RESUMABLE_UPLOAD_STATUSES = frozenset({416, 500, 502, 503, 504})
+MAX_BACKOFF_SECONDS = 60
+
 logger = logging.getLogger("sharepoint")
+
+
+class GraphRetry(Retry):
+    """Retry throttled requests of any method, and other failures of repeatable ones only."""
+
+    @override
+    def is_retry(self, method: str, status_code: int, has_retry_after: bool = False) -> bool:
+        """Whether a response should be retried.
+
+        Args:
+            method: The request method.
+            status_code: The response status.
+            has_retry_after: Whether the response has a `Retry-After` header.
+
+        Returns:
+            Whether to send the request again.
+        """
+        if status_code in THROTTLED_STATUSES:
+            return True
+        return super().is_retry(method, status_code, has_retry_after)
 
 
 class SharePointError(Exception):
@@ -116,15 +155,16 @@ class GraphClient:
         """
         self.config = config
         self.timeout = int(config["request_timeout"])
+        self.max_retries = int(config["max_retries"])
         self._access_token: str | None = None
         self._token_expires_at = 0.0
         self._refresh_token: str | None = config.get("refresh_token")
 
-        retry = Retry(
-            total=int(config["max_retries"]),
+        retry = GraphRetry(
+            total=self.max_retries,
             backoff_factor=1,
             status_forcelist=(429, 500, 502, 503, 504),
-            allowed_methods=None,  # Retry every method: uploads and deletes are idempotent here
+            allowed_methods=REPEATABLE_METHODS,
             respect_retry_after_header=True,
             raise_on_status=False,
         )
@@ -416,10 +456,20 @@ class GraphClient:
     def delete(self, item: DriveItem) -> None:
         """Delete an item. SharePoint moves it to the site recycle bin.
 
+        An item that is already gone counts as deleted: a `DELETE` sent again after a lost
+        response finds nothing to delete.
+
         Args:
             item: The item to delete.
         """
-        self.request("DELETE", f"/drives/{self.drive_id}/items/{item.id}")
+        response = self.request(
+            "DELETE",
+            f"/drives/{self.drive_id}/items/{item.id}",
+            expected=(200, 204, 404),
+            action=f"Deleting '{item.path}'",
+        )
+        if response.status_code == 404:  # noqa: PLR2004
+            logger.info("'%s' was already deleted", item.path)
 
     def ensure_folder(self, path: str, *, create: bool) -> None:
         """Make sure a folder exists at a library-relative path.
@@ -479,23 +529,26 @@ class GraphClient:
     def upload_large(
         self,
         path: str,
-        chunks: Iterator[bytes],
+        source: Path,
         total_size: int,
         conflict_behavior: str,
+        chunk_size: int,
     ) -> DriveItem:
         """Upload a file in chunks through a Graph upload session.
 
+        If a chunk fails with a server error or a lost response, the session is asked which
+        bytes it still needs and the upload resumes from there, up to `max_retries` times in a
+        row. A chunk is never simply sent again, as Graph may already have stored it.
+
         Args:
             path: The destination path relative to the root of the document library.
-            chunks: The file contents. Every chunk but the last must be a multiple of 320 KiB.
+            source: The local file to upload.
             total_size: The file size in bytes.
             conflict_behavior: `replace`, `rename` or `fail`.
+            chunk_size: The chunk size in bytes, a multiple of 320 KiB.
 
         Returns:
             The uploaded item.
-
-        Raises:
-            SharePointError: If the session ends without returning the uploaded item.
         """
         session = self.request(
             "POST",
@@ -505,31 +558,112 @@ class GraphClient:
         upload_url = session["uploadUrl"]
 
         try:
-            offset = 0
-            response: requests.Response | None = None
-            for chunk in chunks:
-                end = offset + len(chunk) - 1
-                response = self.request(
-                    "PUT",
-                    upload_url,
-                    authenticated=False,
-                    data=chunk,
-                    headers={
-                        "Content-Length": str(len(chunk)),
-                        "Content-Range": f"bytes {offset}-{end}/{total_size}",
-                    },
-                )
-                offset = end + 1
-                logger.debug("Uploaded %d of %d bytes of '%s'", offset, total_size, path)
+            return self._send_chunks(upload_url, path, source, total_size, chunk_size)
         except BaseException:
             # Cancel the session so the partial upload does not linger on the server.
             self.session.delete(upload_url, timeout=self.timeout)
             raise
 
-        if response is None or response.status_code not in {200, 201}:
+    def _send_chunks(
+        self,
+        upload_url: str,
+        path: str,
+        source: Path,
+        total_size: int,
+        chunk_size: int,
+    ) -> DriveItem:
+        """Send a file to an upload session, resuming after interrupted chunks.
+
+        Raises:
+            SharePointError: If a chunk is refused, or keeps failing, or the session ends
+                without creating the file.
+        """
+        parent = path.rpartition("/")[0]
+        offset = 0
+        failures = 0
+        with source.open("rb") as fh:
+            while offset < total_size:
+                fh.seek(offset)
+                chunk = fh.read(chunk_size)
+                end = offset + len(chunk) - 1
+                try:
+                    # Upload session URLs are pre-authenticated and take no bearer token.
+                    response = self.session.put(
+                        upload_url,
+                        data=chunk,
+                        headers={
+                            "Content-Length": str(len(chunk)),
+                            "Content-Range": f"bytes {offset}-{end}/{total_size}",
+                        },
+                        timeout=self.timeout,
+                    )
+                except (requests.ConnectionError, requests.Timeout) as exc:
+                    problem = f"{type(exc).__name__}: {exc}"
+                else:
+                    if response.status_code in {200, 201}:
+                        return DriveItem.from_graph(response.json(), parent)
+                    if response.status_code == 202:  # noqa: PLR2004
+                        offset = _next_expected_byte(response.json(), end + 1)
+                        failures = 0
+                        logger.debug("Uploaded %d of %d bytes of '%s'", offset, total_size, path)
+                        continue
+                    if response.status_code not in RESUMABLE_UPLOAD_STATUSES:
+                        raise SharePointError(graph_error_message(response, f"Uploading '{path}'"))
+                    problem = f"status {response.status_code}"
+
+                failures += 1
+                if failures > self.max_retries:
+                    msg = f"Uploading '{path}' failed at byte {offset} of {total_size}: {problem}"
+                    raise SharePointError(msg)
+                logger.warning(
+                    "Upload of '%s' interrupted at byte %d (%s); resuming", path, offset, problem
+                )
+                time.sleep(min(2 ** (failures - 1), MAX_BACKOFF_SECONDS))
+                status = self._upload_status(upload_url)
+                if status is None:
+                    # The session is gone: the last chunk completed the file, but its
+                    # response was lost.
+                    return self._uploaded_item(path, total_size)
+                offset = _next_expected_byte(status, offset)
+
+        return self._uploaded_item(path, total_size)
+
+    def _upload_status(self, upload_url: str) -> dict[str, Any] | None:
+        """Return an upload session's status, or `None` if the session no longer exists."""
+        response = self.session.get(upload_url, timeout=self.timeout)
+        if response.status_code == 404:  # noqa: PLR2004
+            return None
+        if not response.ok:
+            raise SharePointError(graph_error_message(response, "Checking the upload session"))
+        return response.json()
+
+    def _uploaded_item(self, path: str, total_size: int) -> DriveItem:
+        """Return the file an upload session created, after its last response was lost.
+
+        Raises:
+            SharePointError: If no file of the uploaded size is at the path.
+        """
+        item = self.get_item(path)
+        if item is None or item.is_folder or item.size != total_size:
             msg = f"Upload session for '{path}' ended without creating the file"
             raise SharePointError(msg)
-        return DriveItem.from_graph(response.json(), path.rpartition("/")[0])
+        return item
+
+
+def _next_expected_byte(status: Mapping[str, Any], default: int) -> int:
+    """Return the first byte an upload session still expects, from its `nextExpectedRanges`.
+
+    Args:
+        status: An upload session status, or a `202` chunk response.
+        default: The offset to use when the session lists no ranges.
+
+    Returns:
+        The byte offset to send next.
+    """
+    ranges = status.get("nextExpectedRanges") or []
+    if not ranges:
+        return default
+    return int(str(ranges[0]).split("-", 1)[0])
 
 
 def graph_error_message(response: requests.Response, action: str | None = None) -> str:

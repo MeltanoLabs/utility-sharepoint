@@ -398,3 +398,188 @@ def test_chunk_size_is_multiple_of_320_kib(megabytes: int, expected: int) -> Non
     """The chunk size is rounded down to a multiple of 320 KiB."""
     assert transfer.chunk_size_bytes({"chunk_size_mb": megabytes}) == expected
     assert expected % (320 * 1024) == 0
+
+
+# Several files with one destination
+
+
+@pytest.mark.parametrize("behavior", ["replace", "fail"])
+def test_upload_flattened_clash_transfers_nothing(
+    graph: FakeGraph, config: dict[str, Any], behavior: str
+) -> None:
+    """Same-named files from different folders, flattened, stop the upload before it starts.
+
+    With `replace`, the second file would overwrite the first in SharePoint, and deleting the
+    sources would then lose the first file.
+    """
+    local = Path(config["local_path"])
+    write(local, {"q1/return.csv": b"Q1", "q2/return.csv": b"Q2"})
+
+    with pytest.raises(SharePointError, match=r"same destination.*Nothing was transferred"):
+        transfer.upload(
+            *make(
+                config,
+                remote_path="Returns",
+                recursive=True,
+                preserve_folder_structure=False,
+                delete_source_after_transfer=True,
+                conflict_behavior=behavior,
+            )
+        )
+
+    assert graph.files() == {}
+    assert local_files(local) == {"q1/return.csv": b"Q1", "q2/return.csv": b"Q2"}
+
+
+def test_upload_flattened_clash_with_rename_keeps_both(
+    graph: FakeGraph, config: dict[str, Any]
+) -> None:
+    """With `rename`, same-named files from different folders are both kept."""
+    local = Path(config["local_path"])
+    write(local, {"q1/return.csv": b"Q1", "q2/return.csv": b"Q2"})
+
+    transfer.upload(
+        *make(
+            config,
+            remote_path="Returns",
+            recursive=True,
+            preserve_folder_structure=False,
+            delete_source_after_transfer=True,
+            conflict_behavior="rename",
+        )
+    )
+
+    assert graph.files() == {"Returns/return.csv": b"Q1", "Returns/return 1.csv": b"Q2"}
+    assert local_files(local) == {}
+
+
+def test_upload_clash_ignores_case(graph: FakeGraph, config: dict[str, Any]) -> None:
+    """Destinations differing only in case clash, as SharePoint names are case-insensitive."""
+    local = Path(config["local_path"])
+    write(local, {"q1/Return.csv": b"Q1", "q2/return.CSV": b"Q2"})
+
+    with pytest.raises(SharePointError, match="same destination"):
+        transfer.upload(*make(config, recursive=True, preserve_folder_structure=False))
+    assert graph.files() == {}
+
+
+@pytest.mark.parametrize("behavior", ["replace", "fail"])
+def test_download_flattened_clash_transfers_nothing(
+    graph: FakeGraph, config: dict[str, Any], behavior: str
+) -> None:
+    """Same-named files from different folders, flattened, stop the download before it starts."""
+    graph.add_file("Returns/q1/return.csv", b"Q1")
+    graph.add_file("Returns/q2/return.csv", b"Q2")
+
+    with pytest.raises(SharePointError, match=r"same destination.*Nothing was transferred"):
+        transfer.download(
+            *make(
+                config,
+                remote_path="Returns",
+                recursive=True,
+                preserve_folder_structure=False,
+                delete_source_after_transfer=True,
+                conflict_behavior=behavior,
+            )
+        )
+
+    assert not Path(config["local_path"]).exists()
+    assert graph.files() == {"Returns/q1/return.csv": b"Q1", "Returns/q2/return.csv": b"Q2"}
+
+
+def test_download_flattened_clash_with_rename_keeps_both(
+    graph: FakeGraph, config: dict[str, Any]
+) -> None:
+    """With `rename`, same-named files from different folders are both kept locally."""
+    graph.add_file("Returns/q1/return.csv", b"Q1")
+    graph.add_file("Returns/q2/return.csv", b"Q2")
+
+    transfer.download(
+        *make(
+            config,
+            remote_path="Returns",
+            recursive=True,
+            preserve_folder_structure=False,
+            conflict_behavior="rename",
+        )
+    )
+
+    assert local_files(Path(config["local_path"])) == {
+        "return.csv": b"Q1",
+        "return (1).csv": b"Q2",
+    }
+
+
+# Interrupted upload sessions
+
+LARGE_SIZE = 5 * 1024 * 1024 + 7
+LARGE_CHUNK = 1966080  # 2 MiB rounded down to a multiple of 320 KiB
+
+
+def large_content() -> bytes:
+    """Content that spans three 2 MiB chunks."""
+    return bytes(range(256)) * (LARGE_SIZE // 256) + b"x" * (LARGE_SIZE % 256)
+
+
+@pytest.fixture
+def no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip the backoff between resume attempts."""
+    monkeypatch.setattr("utility_sharepoint.client.time.sleep", lambda _: None)
+
+
+@pytest.mark.usefixtures("no_sleep")
+@pytest.mark.parametrize(
+    ("fault", "expected_chunks"),
+    [
+        # A chunk refused before it was stored is sent again from the same byte
+        (("before", 500), [0, LARGE_CHUNK, LARGE_CHUNK, 2 * LARGE_CHUNK]),
+        # A chunk stored but answered with an error is not sent again
+        (("after", 502), [0, LARGE_CHUNK, 2 * LARGE_CHUNK]),
+        # A chunk stored but whose response was lost is not sent again
+        (("after", 0), [0, LARGE_CHUNK, 2 * LARGE_CHUNK]),
+    ],
+)
+def test_upload_session_resumes_from_expected_range(
+    graph: FakeGraph,
+    config: dict[str, Any],
+    fault: tuple[str, int],
+    expected_chunks: list[int],
+) -> None:
+    """After an interrupted chunk, the upload resumes from the byte the session expects."""
+    content = large_content()
+    write(Path(config["local_path"]), {"big.bin": content})
+    graph.chunk_faults = [("", 0), fault]  # the second chunk is interrupted
+
+    transfer.upload(*make(config, chunk_size_mb=2, max_retries=2))
+
+    assert graph.files() == {"big.bin": content}
+    assert [int(r.split()[1].split("-")[0]) for r in graph.upload_chunks] == expected_chunks
+
+
+@pytest.mark.usefixtures("no_sleep")
+def test_upload_session_lost_final_response(graph: FakeGraph, config: dict[str, Any]) -> None:
+    """When the last chunk completes the file but its response is lost, the file is found."""
+    content = large_content()
+    write(Path(config["local_path"]), {"big.bin": content})
+    graph.chunk_faults = [("", 0), ("", 0), ("after", 0)]
+
+    summary = transfer.upload(*make(config, chunk_size_mb=2, max_retries=1))
+
+    assert graph.files() == {"big.bin": content}
+    assert len(graph.upload_chunks) == 3
+    assert summary.transferred == 1
+
+
+@pytest.mark.usefixtures("no_sleep")
+def test_upload_session_gives_up_after_max_retries(
+    graph: FakeGraph, config: dict[str, Any]
+) -> None:
+    """A chunk that keeps failing stops the upload after `max_retries` resumes."""
+    write(Path(config["local_path"]), {"big.bin": large_content()})
+    graph.chunk_faults = [("before", 500)] * 3
+
+    with pytest.raises(SharePointError, match=r"failed at byte 0 .*status 500"):
+        transfer.upload(*make(config, chunk_size_mb=2, max_retries=2))
+
+    assert graph.files() == {}
+    assert len(graph.upload_chunks) == 3
