@@ -65,6 +65,18 @@ def test_refresh_proxy(graph: FakeGraph, config: dict[str, Any]) -> None:
     assert graph.token_requests == [{"grant_type": "refresh_token", "refresh_token": "refresh"}]
 
 
+def test_refresh_token_without_client_id(graph: FakeGraph, config: dict[str, Any]) -> None:
+    """A refresh token without `client_id` fails before calling Entra ID, naming the setting.
+
+    Entra ID needs the ID of the app the token was issued to, and rejects the request with the
+    cryptic `AADSTS900144` when it is left out.
+    """
+    with pytest.raises(SharePointError, match="`refresh_token` also needs `client_id`"):
+        client_for(without_auth(config), refresh_token="refresh").get_item("")
+    assert graph.token_requests == []
+    assert graph.requests == []
+
+
 def test_missing_credentials(graph: FakeGraph, config: dict[str, Any]) -> None:
     """A config without usable credentials fails before calling Graph."""
     with pytest.raises(SharePointError, match="No usable credentials"):

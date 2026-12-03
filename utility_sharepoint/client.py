@@ -195,6 +195,14 @@ class GraphClient:
             return self.config["refresh_proxy_url"], body, headers
 
         if self._refresh_token:
+            if not client_id:
+                # Without it Entra ID answers with the unhelpful `AADSTS900144`.
+                msg = (
+                    "`refresh_token` also needs `client_id`: the Application (client) ID of the "
+                    "app registration the token was issued to (plus `client_secret` for a web "
+                    "app, and `tenant_id` for a single-tenant app), or set `refresh_proxy_url`"
+                )
+                raise SharePointError(msg)
             body = {
                 "grant_type": "refresh_token",
                 "refresh_token": self._refresh_token,

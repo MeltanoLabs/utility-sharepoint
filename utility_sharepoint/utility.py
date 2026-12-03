@@ -73,8 +73,10 @@ class SharePointUtility(PluginBase):
             title="Refresh Token",
             description=(
                 "OAuth refresh token for delegated access as a user, with the scopes "
-                "`Files.ReadWrite.All` and `offline_access`. When set, it is used instead of "
-                "the client credentials grant."
+                "`Files.ReadWrite.All` and `offline_access`. Needs the `client_id` of the app "
+                "the token was issued to (plus `client_secret` for a web app, and `tenant_id` "
+                "for a single-tenant app), unless `refresh_proxy_url` is set. When set, it is "
+                "used instead of the client credentials grant."
             ),
         ),
         th.Property(
@@ -155,7 +157,8 @@ class SharePointUtility(PluginBase):
             th.StringType,
             title="Local Path",
             description=(
-                "Path on the local machine. `download` writes into this directory, creating "
+                "Path on the local machine, required for `download` and `upload` (not for "
+                "`list`). `download` writes into this directory, creating "
                 "it if needed. `upload` reads this file, directory, or glob pattern (e.g. "
                 "`output/*.csv` or `output/**/*.parquet`). Relative paths are resolved "
                 "from the working directory, which is the project root under Meltano. Can "
