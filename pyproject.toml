@@ -37,7 +37,7 @@ requires-python = ">=3.10"
 dependencies = [
     "click>=8",
     "requests~=2.34.2",
-    "singer-sdk~=0.54.9",
+    "singer-sdk>=0.54.9,<0.56.0",
 ]
 
 [project.scripts]
